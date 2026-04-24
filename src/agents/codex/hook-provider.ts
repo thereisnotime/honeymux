@@ -16,8 +16,23 @@ export class CodexHookProvider extends AgentProvider {
 
   constructor(client: TmuxControlClient) {
     super();
+    // holdPermissionConnections=false: Codex runs hooks strictly before its
+    // native approval UI, so any blocking here would hide the user's in-pane
+    // prompt. The hook is fire-and-forget and we expose the event purely as
+    // a notification; the user answers Codex directly in the pane.
     this.socketServer = new HookSocketServer(getCodexSocketPath(), false);
     this.ttyResolver = new TmuxTtyResolver(client);
+  }
+
+  /**
+   * The hook has already exited by the time honeymux's dialog is visible, so
+   * there is no live socket to write a decision back to. We keep the method
+   * for parity with the other providers so the allow/deny buttons at least
+   * dismiss honeymux's local view (matching Gemini's UX); the authoritative
+   * decision is always the one the user gives to Codex in the pane.
+   */
+  respondToPermission(_sessionId: string, _toolUseId: string, _decision: "allow" | "deny"): void {
+    // intentional no-op
   }
 
   start(): void {
@@ -36,22 +51,23 @@ export class CodexHookProvider extends AgentProvider {
   }
 
   private async applyTtyMapping(event: AgentEvent): Promise<void> {
-    if (!event.tty || event.isRemote) return;
+    if (event.isRemote) return;
 
-    const mapping = await this.resolveTty(event.tty);
+    const mapping = event.paneId
+      ? await this.ttyResolver.resolvePaneId(event.paneId)
+      : event.tty
+        ? await this.ttyResolver.resolveTty(event.tty)
+        : undefined;
     if (!mapping) return;
 
     event.paneId = mapping.paneId;
     event.sessionName = mapping.sessionName;
+    event.tty = mapping.tty;
     event.windowId = mapping.windowId;
   }
 
   private async handleHookEvent(event: AgentEvent): Promise<void> {
     await this.applyTtyMapping(event);
     this.emitAgentEvent(event);
-  }
-
-  private async resolveTty(tty: string) {
-    return this.ttyResolver.resolveTty(tty);
   }
 }

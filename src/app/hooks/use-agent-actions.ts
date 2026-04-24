@@ -268,8 +268,10 @@ export function useAgentActions({
         return;
       }
       const agentType = session?.agentType;
-      let provider: ClaudeHookProvider | GeminiHookProvider | OpenCodePluginProvider | undefined;
-      if (agentType === "opencode") {
+      let provider: ClaudeHookProvider | CodexHookProvider | GeminiHookProvider | OpenCodePluginProvider | undefined;
+      if (agentType === "codex") {
+        provider = registry.getProvider("codex-hook") as CodexHookProvider | undefined;
+      } else if (agentType === "opencode") {
         provider = registry.getProvider("opencode-plugin") as OpenCodePluginProvider | undefined;
       } else if (agentType === "gemini") {
         provider = registry.getProvider("gemini-hook") as GeminiHookProvider | undefined;
