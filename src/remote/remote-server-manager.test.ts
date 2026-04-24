@@ -257,51 +257,8 @@ describe("RemoteServerManager remote hook ingress", () => {
     expect(runCommandArgs).not.toHaveBeenCalled();
   });
 
-  it("routes bracketed paste through remote tmux paste-buffer", async () => {
+  it("routes bracketed paste through a single set-buffer ; paste-buffer command", async () => {
     const runCommandArgs = mock(async () => {});
-    const runRemoteShellCommand = mock(async (_argv: string[], _options?: { stdin?: string }) => ({
-      exitCode: 0,
-      stderr: "",
-      stdout: "",
-    }));
-    const sendCommand = mock(async () => "");
-    const manager = new RemoteServerManager({ runCommandArgs } as any, [{ host: "dev-box", name: "dev-box" }]);
-
-    (manager as any).clients.set("dev-box", {
-      isConnected: true,
-      runRemoteShellCommand,
-      sendCommand,
-    });
-    (manager as any).paneMappings.set("%10", {
-      localPaneId: "%10",
-      remotePaneId: "%77",
-      serverName: "dev-box",
-    });
-
-    expect(manager.routeInput("%10", "\x1b[200~hello\nworld\x1b[201~")).toBe(true);
-    await Promise.resolve();
-    await Promise.resolve();
-
-    expect(sendCommand).toHaveBeenCalledTimes(1);
-    const [loadArgv, loadOptions] = runRemoteShellCommand.mock.calls[0]!;
-    const bufferName = (loadArgv as string[])[5]!;
-    expect(loadArgv).toEqual(["tmux", "-L", "honeymux", "load-buffer", "-b", bufferName, "-"]);
-    expect(loadOptions).toEqual({ stdin: "hello\nworld" });
-    expect(bufferName).toMatch(/^hmx-paste-[0-9a-f]+$/);
-    expect(sendCommand).toHaveBeenCalledWith(`paste-buffer -p -d -b '${bufferName}' -t '%77'`);
-    expect(runCommandArgs).not.toHaveBeenCalled();
-  });
-
-  it("queues subsequent keystrokes behind an in-flight remote paste", async () => {
-    const runCommandArgs = mock(async () => {});
-    let releaseLoadBuffer!: () => void;
-    const loadBlocked = new Promise<void>((resolve) => {
-      releaseLoadBuffer = resolve;
-    });
-    const runRemoteShellCommand = mock(async () => {
-      await loadBlocked;
-      return { exitCode: 0, stderr: "", stdout: "" };
-    });
     const sendCalls: string[] = [];
     const sendCommand = mock(async (cmd: string) => {
       sendCalls.push(cmd);
@@ -311,7 +268,35 @@ describe("RemoteServerManager remote hook ingress", () => {
 
     (manager as any).clients.set("dev-box", {
       isConnected: true,
-      runRemoteShellCommand,
+      sendCommand,
+    });
+    (manager as any).paneMappings.set("%10", {
+      localPaneId: "%10",
+      remotePaneId: "%77",
+      serverName: "dev-box",
+    });
+
+    expect(manager.routeInput("%10", "\x1b[200~hello\nworld\x1b[201~")).toBe(true);
+
+    expect(sendCalls).toHaveLength(1);
+    const match = sendCalls[0]!.match(
+      /^set-buffer -b '(hmx-paste-[0-9a-f]+)' "hello\\012world" ; paste-buffer -p -d -b '\1' -t '%77'$/,
+    );
+    expect(match).not.toBeNull();
+    expect(runCommandArgs).not.toHaveBeenCalled();
+  });
+
+  it("preserves paste-then-keystroke order on the wire", async () => {
+    const runCommandArgs = mock(async () => {});
+    const sendCalls: string[] = [];
+    const sendCommand = mock(async (cmd: string) => {
+      sendCalls.push(cmd);
+      return "";
+    });
+    const manager = new RemoteServerManager({ runCommandArgs } as any, [{ host: "dev-box", name: "dev-box" }]);
+
+    (manager as any).clients.set("dev-box", {
+      isConnected: true,
       sendCommand,
     });
     (manager as any).paneMappings.set("%10", {
@@ -323,17 +308,8 @@ describe("RemoteServerManager remote hook ingress", () => {
     expect(manager.routeInput("%10", "\x1b[200~paste\x1b[201~")).toBe(true);
     expect(manager.routeInput("%10", "\r")).toBe(true);
 
-    // Let microtasks run; load-buffer is still blocked, so neither the
-    // paste-buffer command nor the queued keystroke should have been sent.
-    await Bun.sleep(0);
-    expect(sendCalls).toEqual([]);
-
-    releaseLoadBuffer();
-    await Bun.sleep(0);
-    await Bun.sleep(0);
-
     expect(sendCalls).toHaveLength(2);
-    expect(sendCalls[0]!).toMatch(/^paste-buffer /);
+    expect(sendCalls[0]!).toMatch(/^set-buffer -b 'hmx-paste-[0-9a-f]+' "paste" ; paste-buffer /);
     expect(sendCalls[1]!).toBe("send-keys -H -t '%77' 0d");
   });
 

@@ -9,66 +9,34 @@ describe("remote paste helpers", () => {
     expect(extractBracketedPastePayload("\x1b[200~hello\x1b[201~x")).toBeNull();
   });
 
-  it("loads paste text through remote tmux stdin before pasting into the pane", async () => {
-    const runRemoteShellCommand = mock(async () => ({ exitCode: 0, stderr: "", stdout: "" }));
+  it("sends set-buffer and paste-buffer as a single control-mode command", async () => {
     const sendCommand = mock(async () => "");
 
-    await pasteTextIntoRemotePane(
-      {
-        runRemoteShellCommand,
-        sendCommand,
-      },
-      "%77",
-      "hello\n';\x1b[31mworld",
-      { bufferName: "hmx-paste-test" },
-    );
+    await pasteTextIntoRemotePane({ sendCommand }, "%77", "hello\n';\x1b[31mworld", { bufferName: "hmx-paste-test" });
 
-    expect(runRemoteShellCommand).toHaveBeenCalledWith(
-      ["tmux", "-L", "honeymux", "load-buffer", "-b", "hmx-paste-test", "-"],
-      { stdin: "hello\n';\x1b[31mworld" },
+    expect(sendCommand).toHaveBeenCalledTimes(1);
+    expect(sendCommand).toHaveBeenCalledWith(
+      `set-buffer -b 'hmx-paste-test' "hello\\012';\\033[31mworld" ; paste-buffer -p -d -b 'hmx-paste-test' -t '%77'`,
     );
-    expect(sendCommand).toHaveBeenCalledWith("paste-buffer -p -d -b 'hmx-paste-test' -t '%77'");
   });
 
-  it("deletes the temporary paste buffer if pasting fails", async () => {
+  it("does nothing for empty pastes", async () => {
+    const sendCommand = mock(async () => "");
+    await pasteTextIntoRemotePane({ sendCommand }, "%77", "", { bufferName: "hmx-paste-test" });
+    expect(sendCommand).not.toHaveBeenCalled();
+  });
+
+  it("deletes the temporary paste buffer if the combined command fails", async () => {
     const error = new Error("pane missing");
-    const runRemoteShellCommand = mock(async () => ({ exitCode: 0, stderr: "", stdout: "" }));
     const sendCommand = mock(async (cmd: string) => {
-      if (cmd.startsWith("paste-buffer")) throw error;
+      if (cmd.startsWith("set-buffer")) throw error;
       return "";
     });
 
     await expect(
-      pasteTextIntoRemotePane(
-        {
-          runRemoteShellCommand,
-          sendCommand,
-        },
-        "%77",
-        "hello",
-        { bufferName: "hmx-paste-test" },
-      ),
+      pasteTextIntoRemotePane({ sendCommand }, "%77", "hello", { bufferName: "hmx-paste-test" }),
     ).rejects.toThrow(error);
 
-    expect(sendCommand).toHaveBeenCalledWith("delete-buffer -b 'hmx-paste-test'");
-  });
-
-  it("surfaces remote tmux load-buffer failures", async () => {
-    const runRemoteShellCommand = mock(async () => ({ exitCode: 1, stderr: "no server", stdout: "" }));
-    const sendCommand = mock(async () => "");
-
-    await expect(
-      pasteTextIntoRemotePane(
-        {
-          runRemoteShellCommand,
-          sendCommand,
-        },
-        "%77",
-        "hello",
-        { bufferName: "hmx-paste-test" },
-      ),
-    ).rejects.toThrow("remote tmux load-buffer failed: no server");
-
-    expect(sendCommand).not.toHaveBeenCalled();
+    expect(sendCommand).toHaveBeenLastCalledWith("delete-buffer -b 'hmx-paste-test'");
   });
 });
