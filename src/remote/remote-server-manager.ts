@@ -18,6 +18,7 @@ import { getTmuxServer } from "../util/tmux-server.ts";
 import { type RemotePaneBinding, validateRemoteAgentEvent } from "./agent-event-validator.ts";
 import { ForwardedRemoteAgentIngressFactory } from "./agent-transport.ts";
 import { MirrorLayoutManager } from "./mirror-layout.ts";
+import { extractBracketedPastePayload, pasteTextIntoRemotePane } from "./paste.ts";
 import { buildRemoteProxyProcessArgv } from "./proxy-command.ts";
 import { RemoteProxyServer } from "./proxy-server.ts";
 import { RemoteControlClient } from "./remote-control-client.ts";
@@ -92,6 +93,7 @@ export class RemoteServerManager extends EventEmitter {
   private mirrors = new Map<string, MirrorLayoutManager>();
   private paneMappings = new Map<string, RemotePaneMapping>();
   private proxyServer: RemoteProxyServer;
+  private remoteInputChainByPane = new Map<string, Promise<void>>();
   private remotePaneIdentityCache = new Map<string, CachedRemotePaneIdentityMap>();
   private remotePermissionStates = new Map<string, RemotePermissionState>();
   private remotePidBindingCache = new Map<string, CachedRemotePaneBindingValidation>();
@@ -399,6 +401,21 @@ export class RemoteServerManager extends EventEmitter {
     const client = this.clients.get(mapping.serverName);
     if (!client || !client.isConnected) return false;
 
+    const pasteText = extractBracketedPastePayload(data);
+    if (pasteText !== null) {
+      this.chainRemoteInput(paneId, () =>
+        pasteTextIntoRemotePane(client, mapping.remotePaneId, pasteText).catch((err) => {
+          const message = err instanceof Error ? err.message : String(err);
+          log(
+            "remote",
+            `remote paste failed for ${this.serverTag(mapping.serverName)} pane=${mapping.remotePaneId}: ${message}`,
+          );
+          this.emit("warning", `Remote paste failed for ${mapping.serverName}: ${message}`);
+        }),
+      );
+      return true;
+    }
+
     if (data === "\x1b") {
       // Remote-backed panes can still leave the local proxy pane's tmux in a
       // stray copy mode (for example after local mouse-wheel scroll). Cancel
@@ -410,9 +427,17 @@ export class RemoteServerManager extends EventEmitter {
       this.localClient.runCommandArgs(["send-keys", "-X", "-t", paneId, "cancel"]).catch(() => {});
     }
 
-    // Send raw bytes via send-keys -H (hex mode)
+    // Send raw bytes via send-keys -H (hex mode). Pastes ride an out-of-band
+    // ssh exec while keystrokes ride the persistent control-mode pipe, so a
+    // keystroke arriving during a paste would otherwise reach the remote pane
+    // first. Queue behind any in-flight chain to preserve typed order.
     const hex = Buffer.from(data).toString("hex").match(/.{2}/g)!.join(" ");
-    client.sendCommand(`send-keys -H -t ${mapping.remotePaneId} ${hex}`).catch(() => {});
+    const sendKeysCmd = `send-keys -H -t ${quoteTmuxArg("remotePaneId", mapping.remotePaneId)} ${hex}`;
+    if (this.remoteInputChainByPane.has(paneId)) {
+      this.chainRemoteInput(paneId, () => client.sendCommand(sendKeysCmd));
+    } else {
+      client.sendCommand(sendKeysCmd).catch(() => {});
+    }
     return true;
   }
 
@@ -562,6 +587,24 @@ export class RemoteServerManager extends EventEmitter {
     this.remotePidBindingCache.clear();
     this.localPaneMetadataCache = { at: 0, mappings: new Map() };
     this.proxyServer.stop();
+  }
+
+  /**
+   * Serialize remote-pane input ops behind any in-flight paste for the same
+   * pane so the remote pane sees keystrokes and paste content in typed order.
+   */
+  private chainRemoteInput(paneId: string, op: () => Promise<unknown>): void {
+    const prior = this.remoteInputChainByPane.get(paneId) ?? Promise.resolve();
+    const next = prior.then(op).then(
+      () => undefined,
+      () => undefined,
+    );
+    this.remoteInputChainByPane.set(paneId, next);
+    next.then(() => {
+      if (this.remoteInputChainByPane.get(paneId) === next) {
+        this.remoteInputChainByPane.delete(paneId);
+      }
+    });
   }
 
   /**

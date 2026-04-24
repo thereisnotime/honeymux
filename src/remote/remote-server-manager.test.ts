@@ -253,8 +253,88 @@ describe("RemoteServerManager remote hook ingress", () => {
 
     expect(manager.routeInput("%10", "ab")).toBe(true);
 
-    expect(sendCommand).toHaveBeenCalledWith("send-keys -H -t %77 61 62");
+    expect(sendCommand).toHaveBeenCalledWith("send-keys -H -t '%77' 61 62");
     expect(runCommandArgs).not.toHaveBeenCalled();
+  });
+
+  it("routes bracketed paste through remote tmux paste-buffer", async () => {
+    const runCommandArgs = mock(async () => {});
+    const runRemoteShellCommand = mock(async (_argv: string[], _options?: { stdin?: string }) => ({
+      exitCode: 0,
+      stderr: "",
+      stdout: "",
+    }));
+    const sendCommand = mock(async () => "");
+    const manager = new RemoteServerManager({ runCommandArgs } as any, [{ host: "dev-box", name: "dev-box" }]);
+
+    (manager as any).clients.set("dev-box", {
+      isConnected: true,
+      runRemoteShellCommand,
+      sendCommand,
+    });
+    (manager as any).paneMappings.set("%10", {
+      localPaneId: "%10",
+      remotePaneId: "%77",
+      serverName: "dev-box",
+    });
+
+    expect(manager.routeInput("%10", "\x1b[200~hello\nworld\x1b[201~")).toBe(true);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(sendCommand).toHaveBeenCalledTimes(1);
+    const [loadArgv, loadOptions] = runRemoteShellCommand.mock.calls[0]!;
+    const bufferName = (loadArgv as string[])[5]!;
+    expect(loadArgv).toEqual(["tmux", "-L", "honeymux", "load-buffer", "-b", bufferName, "-"]);
+    expect(loadOptions).toEqual({ stdin: "hello\nworld" });
+    expect(bufferName).toMatch(/^hmx-paste-[0-9a-f]+$/);
+    expect(sendCommand).toHaveBeenCalledWith(`paste-buffer -p -d -b '${bufferName}' -t '%77'`);
+    expect(runCommandArgs).not.toHaveBeenCalled();
+  });
+
+  it("queues subsequent keystrokes behind an in-flight remote paste", async () => {
+    const runCommandArgs = mock(async () => {});
+    let releaseLoadBuffer!: () => void;
+    const loadBlocked = new Promise<void>((resolve) => {
+      releaseLoadBuffer = resolve;
+    });
+    const runRemoteShellCommand = mock(async () => {
+      await loadBlocked;
+      return { exitCode: 0, stderr: "", stdout: "" };
+    });
+    const sendCalls: string[] = [];
+    const sendCommand = mock(async (cmd: string) => {
+      sendCalls.push(cmd);
+      return "";
+    });
+    const manager = new RemoteServerManager({ runCommandArgs } as any, [{ host: "dev-box", name: "dev-box" }]);
+
+    (manager as any).clients.set("dev-box", {
+      isConnected: true,
+      runRemoteShellCommand,
+      sendCommand,
+    });
+    (manager as any).paneMappings.set("%10", {
+      localPaneId: "%10",
+      remotePaneId: "%77",
+      serverName: "dev-box",
+    });
+
+    expect(manager.routeInput("%10", "\x1b[200~paste\x1b[201~")).toBe(true);
+    expect(manager.routeInput("%10", "\r")).toBe(true);
+
+    // Let microtasks run; load-buffer is still blocked, so neither the
+    // paste-buffer command nor the queued keystroke should have been sent.
+    await Bun.sleep(0);
+    expect(sendCalls).toEqual([]);
+
+    releaseLoadBuffer();
+    await Bun.sleep(0);
+    await Bun.sleep(0);
+
+    expect(sendCalls).toHaveLength(2);
+    expect(sendCalls[0]!).toMatch(/^paste-buffer /);
+    expect(sendCalls[1]!).toBe("send-keys -H -t '%77' 0d");
   });
 
   it("cancels stray local copy mode before forwarding Escape to a remote pane", async () => {
@@ -276,7 +356,7 @@ describe("RemoteServerManager remote hook ingress", () => {
     await Promise.resolve();
 
     expect(runCommandArgs).toHaveBeenCalledWith(["send-keys", "-X", "-t", "%10", "cancel"]);
-    expect(sendCommand).toHaveBeenCalledWith("send-keys -H -t %77 1b");
+    expect(sendCommand).toHaveBeenCalledWith("send-keys -H -t '%77' 1b");
   });
 
   it("forces a mirror sync during conversion when the pane mapping is missing", async () => {
